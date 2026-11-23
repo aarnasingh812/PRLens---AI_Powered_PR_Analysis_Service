@@ -92,10 +92,10 @@ Open [Swagger UI](http://127.0.0.1:8000/docs) to verify the API is running.
 
 ## Review a PR with the manual API
 
-1. Choose a small PR that modifies a text file already present on the repository's default branch. For example, for `https://github.com/OWNER/REPO/pull/123`, use `https://github.com/OWNER/REPO` and PR number `123`.
-2. In [Swagger UI](http://127.0.0.1:8000/docs), expand **POST /start_task/**, select **Try it out**, enter the request body below, and select **Execute**. For a private repository, add a `github_token` field containing a GitHub token with read access to the repository's pull requests and contents.
-3. Copy the `task_id` from the response. Expand **GET /task_status/{task_id}/**, select **Try it out**, paste the ID, and select **Execute**. Repeat while the status is `PENDING`.
-4. On `SUCCESS`, read `result.results`. Each entry contains a `filename` and a `results` string with Gemini's JSON findings. Each issue can include a type, line number, description, and suggestion. Check `result.error` for a GitHub or Gemini error even when the Celery status is `SUCCESS`. If Celery reports `FAILURE`, check the top-level `error` field and the worker logs.
+1. Choose a small PR with code changes. For example, for `https://github.com/OWNER/REPO/pull/123`, use `https://github.com/OWNER/REPO` and PR number `123`.
+2. In [Swagger UI](http://127.0.0.1:8000/docs), expand **POST /start_task/**, select **Try it out**, enter the request body below, and select **Execute**. The instructions below explain how to enable authenticated GitHub requests.
+3. Copy the `task_id` from the response. Expand **GET /task_status/{task_id}/**, select **Try it out**, paste the ID, and select **Execute**. Repeat while the status is `PENDING` or `STARTED`. An unknown or expired task returns HTTP `404`.
+4. On `SUCCESS`, read `result.results`. Each entry contains a `filename` and a `results` string with Gemini's JSON findings. The result includes the reviewed `head_sha` and `base_sha`. Check `partial`, `file_errors`, and `skipped` for gaps in coverage. On `FAILURE`, check the top-level `error` field and the worker logs.
 
 ```json
 {
@@ -104,13 +104,15 @@ Open [Swagger UI](http://127.0.0.1:8000/docs) to verify the API is running.
 }
 ```
 
-The manual API fetches file contents from the default branch. Findings can refer to an older version of a file, and fetching a newly added or renamed file can fail. Use the GitHub App pilot for a review anchored to the PR diff. Manual task results expire from Redis after 24 hours.
+The manual API reviews paginated GitHub diffs, including added, renamed, and removed files when GitHub supplies a patch. It screens each file before sending diff text to Gemini. Manual task results expire from Redis after 24 hours.
+
+For authenticated GitHub requests, generate a Fernet key using `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Store it as `PRLENS_MANUAL_TOKEN_KEY` in the `.env` shared by the API and worker and restart both. Then add `github_token` to the request body with a token that can read the PR. The credential is encrypted in Redis and removed when the task finishes, with a 24-hour expiry as a fallback. For a private repository, also add its numeric repository ID to `PRLENS_GEMINI_PRIVATE_REPOSITORY_IDS`.
 
 If you set `PRLENS_MANUAL_API_KEY` in `.env`, supply it as the `X-PRLens-API-Key` header on both API requests. With a GitHub webhook secret configured, the manual routes require a manual API key to be enabled.
 
 ## Set up automatic GitHub reviews
 
-Complete the base installation above and use a checkout that contains `app/github_app/`. The pilot validates signed webhooks, stores deliveries in PostgreSQL, and uses Celery Beat to dispatch review jobs. The worker screens changed lines, checks usage limits, and asks Gemini for findings. A qualifying finding must match a line in the current diff before the worker can post it to GitHub.
+Complete the base installation above. PRLens validates each signed webhook and saves the delivery in PostgreSQL. It returns `202 Accepted`, then immediately tries to queue the review job in Redis. A duplicate delivery ID is acknowledged without submitting another job. The Celery worker screens changed lines, checks usage limits, and asks Gemini for findings. A qualifying finding must match a line in the current diff before the worker can post it to GitHub.
 
 ### 1. Start PostgreSQL and initialize the schema
 
@@ -130,6 +132,8 @@ PRLENS_DATABASE_URL=postgresql://prlens:prlens-dev@127.0.0.1:5432/prlens
 ```bash
 python -m app.github_app.store
 ```
+
+Run the same command when upgrading an existing installation, before restarting the API, worker, and scheduler.
 
 ### 2. Register and install the GitHub App
 
@@ -157,7 +161,9 @@ Restart the API and worker from step 4 of the base setup so they load the new co
 python -m celery -A app.celery_app:app beat --loglevel=info
 ```
 
-Beat checks for pending deliveries every five seconds. The default estimated model budget is USD 2 per installation per month (`PRLENS_MONTHLY_BUDGET_MICRODOLLARS=2000000`), with up to 12 model calls across revisions of a PR (`PRLENS_MAX_CALLS_PER_PR=12`). To use another model, set `PRLENS_REVIEW_MODEL` and provide that model's input and output prices in USD per million tokens through `PRLENS_INPUT_USD_PER_MILLION` and `PRLENS_OUTPUT_USD_PER_MILLION`. The pilot expects a model that supports structured output. [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) · [Structured output](https://ai.google.dev/gemini-api/docs/structured-output)
+Celery Beat runs a recovery sweep once a minute. A new delivery that remains unfinished becomes eligible for recovery after 90 seconds. If a review attempt schedules a retry, the sweep picks it up once its retry delay has elapsed.
+
+The default estimated model budget is USD 2 per installation per month (`PRLENS_MONTHLY_BUDGET_MICRODOLLARS=2000000`), with up to 12 model calls across revisions of a PR (`PRLENS_MAX_CALLS_PER_PR=12`). To use another model, set `PRLENS_REVIEW_MODEL` and provide that model's input and output prices in USD per million tokens through `PRLENS_INPUT_USD_PER_MILLION` and `PRLENS_OUTPUT_USD_PER_MILLION`. The pilot expects a model that supports structured output. [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) · [Structured output](https://ai.google.dev/gemini-api/docs/structured-output)
 
 ### 4. Verify a review
 
@@ -169,7 +175,7 @@ Beat checks for pending deliveries every five seconds. The default estimated mod
 docker exec prlens-postgres psql -U prlens -d prlens -c "SELECT pr_number, attempts, processed_at, outcome FROM github_delivery ORDER BY next_dispatch_at DESC LIMIT 10;"
 ```
 
-`github_review_run` records the revision, coverage, and GitHub review ID when available. `github_model_usage` records estimated spend and token usage. See the [architecture notes](ARCHITECTURE.md) for the broader hosted design.
+`github_review_run` records the revision, coverage, and GitHub review ID when available. It also stores a pending review until GitHub confirms publication. `github_model_usage` records estimated spend and token usage. A later PR delivery can reconsider a budget-limited revision when funds become available.
 
 #### Example inline review
 
@@ -183,11 +189,15 @@ This screenshot from testing shows PRLens commenting on a changed FastAPI route 
 | --- | --- |
 | The API cannot connect to Redis | Run `docker exec prlens-redis redis-cli ping`. Make sure the worker and API use the same `PRLENS_REDIS_URL`. |
 | A manual task stays `PENDING` | Check the worker is running and connected to Redis, verify the task ID, and check whether the 24-hour result window has elapsed. |
-| The manual API reports a GitHub error | Verify the repo URL and PR number. For private access or rate limits, supply a token with pull request and contents read permissions. For a file lookup failure, try a PR that modifies a file already on the default branch. |
+| The manual API reports a GitHub error | Verify the repo URL and PR number. For private access or rate limits, supply a token with pull request read permissions. Confirm that the API and worker share the manual token key and that any private repository has opted in. |
 | The manual API returns `401` or `404` | Supply the configured `X-PRLens-API-Key`. With a webhook secret set and no manual API key, the routes return `404`. |
 | A GitHub delivery returns `401` or `503` | For `401`, check that the webhook secrets match. For `503`, check PostgreSQL and run the schema setup. After fixing the issue, redeliver the event from GitHub's **Recent deliveries**. |
-| GitHub gets `202` but the delivery stays unprocessed | Check Beat, the worker, and their PostgreSQL and Redis configuration. A `202` acknowledges storage of the delivery. |
+| GitHub gets `202` but the delivery stays unprocessed | A `202` confirms the delivery was saved. Check the API logs for `Could not enqueue GitHub delivery`, confirm the API and worker use the same `PRLENS_REDIS_URL`, and check that Celery Beat is running so it can recover the saved delivery. |
 | Gemini requests fail | Check `GEMINI_API_KEY`, model availability, and the project's quota. Inspect the manual task result or the GitHub review worker logs. |
+
+## Run the regression tests
+
+Run `python -m unittest discover -s tests -v` from the repository root. Set `PRLENS_TEST_DATABASE_URL` to a development PostgreSQL database to include the GitHub App workflow tests. The tests create and remove their own schema. Set `PRLENS_TEST_REDIS_URL` to a disposable Redis instance to test manual job storage with Redis. GitHub and Gemini responses are simulated.
 
 ## Project layout
 

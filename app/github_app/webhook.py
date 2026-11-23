@@ -1,16 +1,21 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 from typing import Annotated
 
 import psycopg
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
+from kombu.exceptions import OperationalError
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 from starlette.concurrency import run_in_threadpool
 
 from .store import accept_delivery
+from .tasks import process_github_delivery
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 MAX_WEBHOOK_BYTES = 2 * 1024 * 1024
 
@@ -49,8 +54,15 @@ def parse_delivery(secret, signature, event, delivery_id, body):
         raise HTTPException(400, "Invalid pull request delivery") from error
 
 
+def enqueue_delivery(delivery_id):
+    try:
+        process_github_delivery.apply_async(args=(delivery_id,), retry=False)
+    except (OperationalError, RedisError):
+        logger.warning("Could not enqueue GitHub delivery %s; recovery will retry it", delivery_id)
+
+
 @router.post("/webhooks/github", status_code=202)
-async def receive_webhook(request: Request):
+async def receive_webhook(request: Request, background_tasks: BackgroundTasks):
     secret = os.getenv("PRLENS_GITHUB_WEBHOOK_SECRET")
     if not secret:
         raise HTTPException(404)
@@ -69,10 +81,12 @@ async def receive_webhook(request: Request):
     if delivery is None:
         return Response(status_code=204)
     try:
-        await run_in_threadpool(
+        inserted = await run_in_threadpool(
             accept_delivery, delivery_id, delivery.installation.id,
             delivery.repository.id, delivery.number,
         )
     except (psycopg.Error, RuntimeError) as error:
         raise HTTPException(503, "Webhook storage unavailable") from error
-    return Response(status_code=202)
+    if inserted:
+        background_tasks.add_task(enqueue_delivery, delivery_id)
+    return Response(status_code=202, background=background_tasks)

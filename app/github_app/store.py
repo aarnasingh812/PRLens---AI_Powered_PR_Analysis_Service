@@ -21,14 +21,17 @@ def migrate():
 
 
 def accept_delivery(delivery_id, installation_id, repository_id, pr_number):
+    # Give the webhook the first dispatch attempt before the recovery sweep can claim it.
     with connect() as db:
-        db.execute(
+        inserted = db.execute(
             """
-            INSERT INTO github_delivery (id, installation_id, repository_id, pr_number)
-            VALUES (%s, %s, %s, %s) ON CONFLICT (id) DO NOTHING
+            INSERT INTO github_delivery (id, installation_id, repository_id, pr_number, next_dispatch_at)
+            VALUES (%s, %s, %s, %s, now() + interval '90 seconds')
+            ON CONFLICT (id) DO NOTHING RETURNING id
             """,
             (delivery_id, installation_id, repository_id, pr_number),
-        )
+        ).fetchone()
+    return inserted is not None
 
 
 def dispatch_due(enqueue):
@@ -96,17 +99,20 @@ def reserve_usage(db, run, estimated_cost, monthly_limit, pr_call_limit):
             """,
             (run["id"], run["installation_id"], run["repository_id"], run["pr_number"]),
         ).fetchone()
-        if spent + estimated_cost > monthly_limit or calls["pr_calls"] >= pr_call_limit:
-            return None
         if calls["run_calls"] >= 2:
-            return None
-        return db.execute(
+            return None, "failed_model_attempts"
+        if calls["pr_calls"] >= pr_call_limit:
+            return None, "skipped_pr_call_limit"
+        if spent + estimated_cost > monthly_limit:
+            return None, "skipped_budget"
+        reservation = db.execute(
             """
             INSERT INTO github_model_usage (run_id, installation_id, billing_month, microdollars)
             VALUES (%s, %s, %s, %s) RETURNING id
             """,
             (run["id"], run["installation_id"], month, estimated_cost),
         ).fetchone()["id"]
+        return reservation, None
 
 
 def record_usage(db, reservation_id, cost, input_tokens, output_tokens):

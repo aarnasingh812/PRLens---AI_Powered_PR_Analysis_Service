@@ -1,40 +1,72 @@
 import logging
 import os
+import time
+from datetime import datetime, timezone
 
 import httpx
+import psycopg
 import requests
-from google.genai import errors, types
+from google.genai import types
+from psycopg.types.json import Jsonb
 
 from app.celery_app import app
 
 from .analysis import Findings, ModelReview, screen, select_comments
-from .github import PullRequest
+from .github import PullRequest, repository_allowed
 from .store import connect, dispatch_due, get_run, record_usage, reserve_usage
 
 logger = logging.getLogger(__name__)
 MAX_DELIVERY_ATTEMPTS = 4
+PUBLICATION_RECONCILIATION_SECONDS = 90
 
 
 class RetryReview(Exception):
-    pass
+    def __init__(self, message, delay=None):
+        super().__init__(message)
+        self.delay = delay
 
 
 class PublicationUncertain(RetryReview):
     pass
 
 
-def retry_delay(error, attempt):
+def response_details(error):
     response = getattr(error, "response", None)
     status = getattr(response, "status_code", None) or getattr(error, "code", None)
-    headers = response.headers if response is not None else {}
-    throttled = status == 429 or (
-        status == 403 and ("Retry-After" in headers or headers.get("X-RateLimit-Remaining") == "0")
-    )
-    if isinstance(error, (RetryReview, httpx.TransportError, requests.ConnectionError, requests.Timeout)):
+    return status if isinstance(status, int) else None, getattr(response, "headers", {}) or {}
+
+
+def rate_limited(error, status, headers):
+    if status == 429:
+        return True
+    if status != 403:
+        return False
+    if "Retry-After" in headers or headers.get("X-RateLimit-Remaining") == "0":
+        return True
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        try:
+            payload = error.response.json()
+        except ValueError:
+            return False
+        return isinstance(payload, dict) and "secondary rate limit" in str(payload.get("message", "")).lower()
+    return False
+
+
+def retry_delay(error, attempt):
+    if isinstance(error, RetryReview) and error.delay is not None:
+        return error.delay
+    status, headers = response_details(error)
+    if isinstance(error, (
+        RetryReview, httpx.TransportError, requests.ConnectionError, requests.Timeout, psycopg.OperationalError,
+    )):
         return 30 * attempt
-    if throttled or (status is not None and status >= 500):
+    if rate_limited(error, status, headers) or (status is not None and status >= 500):
         retry_after = headers.get("Retry-After", "")
-        return max(60 * attempt, int(retry_after) if retry_after.isdecimal() else 0)
+        reset_at = headers.get("X-RateLimit-Reset", "")
+        reset_delay = 0
+        if headers.get("X-RateLimit-Remaining") == "0" and reset_at.isdecimal():
+            reset_delay = int(reset_at) - int(time.time()) + 1
+        return max(60 * attempt, int(retry_after) if retry_after.isdecimal() else 0, reset_delay)
     return None
 
 
@@ -45,9 +77,22 @@ def update_run(db, run_id, state, partial):
     )
 
 
+def finish_screening(db, run_id, state, partial, fingerprints):
+    db.execute(
+        """
+        UPDATE github_review_run SET state = %s, coverage_partial = %s,
+            finding_fingerprints = %s, reviewed_at = now() WHERE id = %s
+        """,
+        (state, partial, fingerprints, run_id),
+    )
+
+
 def save_published(db, run_id, github_review_id):
     db.execute(
-        "UPDATE github_review_run SET state = 'published', github_review_id = %s WHERE id = %s",
+        """
+        UPDATE github_review_run SET state = 'published', github_review_id = %s,
+            publication_payload = NULL, publication_retry_at = NULL WHERE id = %s
+        """,
         (github_review_id, run_id),
     )
 
@@ -68,14 +113,65 @@ def reconcile_publications(db, pull, target):
         markers = {review_marker(row["id"]): row["id"] for row in pending}
         for run_id, github_review_id in pull.find_reviews(markers).items():
             save_published(db, run_id, github_review_id)
+        db.execute(
+            """
+            UPDATE github_review_run SET state = CASE WHEN publication_payload IS NULL
+                THEN 'running' ELSE 'ready_to_publish' END, publication_retry_at = NULL
+            WHERE (installation_id, repository_id, pr_number) = (%s, %s, %s)
+              AND state = 'publishing' AND (publication_retry_at IS NULL OR publication_retry_at <= now())
+            """,
+            target,
+        )
 
 
-def repository_allowed(repository_id, private):
-    disabled_ids = os.getenv("PRLENS_DISABLED_REPOSITORY_IDS", "").split(",")
-    private_ids = os.getenv("PRLENS_GEMINI_PRIVATE_REPOSITORY_IDS", "").split(",")
-    return str(repository_id) not in {value.strip() for value in disabled_ids} and (
-        not private or str(repository_id) in {value.strip() for value in private_ids}
+def publish_run(db, pull, revision, run, attempt):
+    run_id = run["id"]
+    retry_at = run["publication_retry_at"]
+    if retry_at is not None:
+        delay = int((retry_at - datetime.now(timezone.utc)).total_seconds()) + 1
+        if delay > 0:
+            raise PublicationUncertain("Publication is waiting for reconciliation or backoff", delay)
+    if run["state"] == "publishing":
+        raise PublicationUncertain("Publication still needs reconciliation", delay=1)
+    if pull.revision() != revision:
+        raise RetryReview("PR changed before publication")
+
+    payload = run["publication_payload"]
+    db.execute(
+        """
+        UPDATE github_review_run SET state = 'publishing',
+            publication_retry_at = now() + %s * interval '1 second' WHERE id = %s
+        """,
+        (PUBLICATION_RECONCILIATION_SECONDS, run_id),
     )
+    try:
+        github_review_id = pull.publish(revision, payload["summary"], payload["comments"])
+    except requests.HTTPError as error:
+        status, headers = response_details(error)
+        if rate_limited(error, status, headers):
+            delay = retry_delay(error, attempt)
+            db.execute(
+                """
+                UPDATE github_review_run SET state = 'ready_to_publish',
+                    publication_retry_at = now() + %s * interval '1 second' WHERE id = %s
+                """,
+                (delay, run_id),
+            )
+            raise RetryReview("GitHub rate limited publication", delay) from error
+        if status is not None and 400 <= status < 500:
+            db.execute(
+                """
+                UPDATE github_review_run SET state = 'failed_publication',
+                    publication_payload = NULL, publication_retry_at = NULL WHERE id = %s
+                """,
+                (run_id,),
+            )
+            return "failed_publication"
+        raise PublicationUncertain("GitHub publication outcome is unknown") from error
+    except (requests.RequestException, KeyError, ValueError) as error:
+        raise PublicationUncertain("GitHub publication outcome is unknown") from error
+    save_published(db, run_id, github_review_id)
+    return "published"
 
 
 def review_delivery(db, delivery):
@@ -90,9 +186,9 @@ def review_delivery(db, delivery):
 
     run = get_run(db, delivery, revision)
     run_id = run["id"]
-    if run["state"] == "publishing":
-        raise PublicationUncertain("Awaiting publication reconciliation")
-    if run["state"] != "running":
+    if run["state"] in {"ready_to_publish", "publishing"}:
+        return publish_run(db, pull, revision, run, delivery["attempts"])
+    if run["state"] not in {"running", "skipped_budget", "skipped_pr_call_limit"}:
         return run["state"]
 
     files, partial = pull.files()
@@ -101,18 +197,18 @@ def review_delivery(db, delivery):
     screening = screen(files, partial)
     if not screening.chunks:
         state = "skipped_unavailable" if screening.partial else "skipped_scope"
-        update_run(db, run_id, state, screening.partial)
+        finish_screening(db, run_id, state, screening.partial, [])
         return state
 
     model = ModelReview(screening.chunks)
-    reservation = reserve_usage(
+    reservation, reason = reserve_usage(
         db, run, model.reservation(),
         int(os.getenv("PRLENS_MONTHLY_BUDGET_MICRODOLLARS", "2000000")),
         int(os.getenv("PRLENS_MAX_CALLS_PER_PR", "12")),
     )
     if reservation is None:
-        update_run(db, run_id, "skipped_budget", True)
-        return "skipped_budget"
+        update_run(db, run_id, reason, True)
+        return reason
 
     completion = model.request()
     usage = completion.usage_metadata
@@ -136,40 +232,38 @@ def review_delivery(db, delivery):
 
     previous = db.execute(
         """
-        SELECT unnest(finding_fingerprints) AS fingerprint FROM github_review_run
-        WHERE (installation_id, repository_id, pr_number) = (%s, %s, %s)
-          AND state = 'published'
+        SELECT finding_fingerprints FROM github_review_run
+        WHERE (installation_id, repository_id, pr_number) = (%s, %s, %s) AND id <> %s
+          AND state IN ('published', 'quiet', 'skipped_scope')
+        ORDER BY reviewed_at DESC NULLS LAST, id DESC LIMIT 1
         """,
-        target,
-    ).fetchall()
+        (*target, run_id),
+    ).fetchone()
     comments, fingerprints = select_comments(
-        findings, screening.anchors, {row["fingerprint"] for row in previous},
+        findings, screening.anchors, set(previous["finding_fingerprints"]) if previous else set(),
+        screening.partial,
     )
     if pull.revision() != revision:
         raise RetryReview("PR changed during analysis")
     if not comments:
-        update_run(db, run_id, "quiet", screening.partial)
+        finish_screening(db, run_id, "quiet", screening.partial, fingerprints)
         return "quiet"
 
     summary = "PRLens flagged potential bugs in the changed lines below."
     if screening.partial:
         summary += " Review coverage was partial."
+    payload = {"summary": f"{summary}\n\n{review_marker(run_id)}", "comments": comments}
     db.execute(
         """
-        UPDATE github_review_run SET state = 'publishing', coverage_partial = %s, finding_fingerprints = %s
-        WHERE id = %s
+        UPDATE github_review_run SET state = 'ready_to_publish', coverage_partial = %s,
+            finding_fingerprints = %s, publication_payload = %s, publication_retry_at = NULL,
+            reviewed_at = now() WHERE id = %s
         """,
-        (screening.partial, fingerprints, run_id),
+        (screening.partial, fingerprints, Jsonb(payload), run_id),
     )
-    try:
-        github_review_id = pull.publish(revision, f"{summary}\n\n{review_marker(run_id)}", comments)
-    except requests.HTTPError as error:
-        if error.response is not None and 400 <= error.response.status_code < 500:
-            update_run(db, run_id, "failed_publication", screening.partial)
-            return "failed_publication"
-        raise PublicationUncertain("GitHub publication outcome is unknown") from error
-    save_published(db, run_id, github_review_id)
-    return "published"
+    return publish_run(db, pull, revision, {
+        "id": run_id, "state": "ready_to_publish", "publication_payload": payload, "publication_retry_at": None,
+    }, delivery["attempts"])
 
 
 @app.task(ignore_result=True)
@@ -188,10 +282,18 @@ def process_github_delivery(delivery_id):
         ).fetchone()["locked"]
         if not locked:
             return
+        db.execute(
+            """
+            UPDATE github_delivery SET processed_at = now(), outcome = 'failed:attempt_limit'
+            WHERE id = %s AND processed_at IS NULL AND attempts >= %s
+            """,
+            (delivery_id, MAX_DELIVERY_ATTEMPTS),
+        )
         delivery = db.execute(
             """
-            UPDATE github_delivery SET attempts = attempts + 1
-            WHERE id = %s AND processed_at IS NULL RETURNING *
+            UPDATE github_delivery SET attempts = attempts + 1, retry_not_before = NULL
+            WHERE id = %s AND processed_at IS NULL AND (retry_not_before IS NULL OR retry_not_before <= now())
+            RETURNING *
             """,
             (delivery_id,),
         ).fetchone()
@@ -201,16 +303,17 @@ def process_github_delivery(delivery_id):
         attempt = delivery["attempts"]
         try:
             outcome = review_delivery(db, delivery)
-        except (RetryReview, requests.RequestException, httpx.TransportError, errors.APIError) as error:
+        except Exception as error:
             delay = retry_delay(error, attempt)
             if delay is not None and attempt < MAX_DELIVERY_ATTEMPTS:
                 db.execute(
-                    "UPDATE github_delivery SET next_dispatch_at = now() + %s * interval '1 second' WHERE id = %s",
-                    (delay, delivery_id),
+                    """
+                    UPDATE github_delivery SET next_dispatch_at = now() + %s * interval '1 second',
+                        retry_not_before = now() + %s * interval '1 second' WHERE id = %s
+                    """,
+                    (delay, delay, delivery_id),
                 )
                 return
-            outcome = f"failed:{type(error).__name__}"
-        except (KeyError, ValueError, OSError) as error:
             outcome = f"failed:{type(error).__name__}"
         if outcome.startswith("failed"):
             logger.warning("GitHub delivery %s finished with %s", delivery_id, outcome)

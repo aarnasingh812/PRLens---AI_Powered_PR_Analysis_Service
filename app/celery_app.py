@@ -16,6 +16,10 @@ app.conf.update(
     task_serializer='json',
     result_serializer='json',
     accept_content=['json'],
+    redis_socket_connect_timeout=3,
+    redis_socket_timeout=5,
+    broker_transport_options={"socket_connect_timeout": 3, "socket_timeout": 5},
+    result_backend_transport_options={"retry_policy": {"max_retries": 3}},
     result_expires=60 * 60 * 24,  # results expire after 24 hours
 )
 
@@ -23,7 +27,7 @@ if os.getenv("PRLENS_DATABASE_URL"):
     app.conf.beat_schedule = {
         "dispatch-github-deliveries": {
             "task": "app.github_app.tasks.dispatch_github_deliveries",
-            "schedule": 5.0,
+            "schedule": 60.0,
         },
     }
 

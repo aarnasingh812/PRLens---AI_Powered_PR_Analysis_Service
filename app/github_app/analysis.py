@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from pathlib import PurePosixPath
@@ -135,28 +136,60 @@ def clean_comment(text):
     return re.sub(r"([\\\x60*_{}\[\]()<>#!|~])", r"\\\1", text)
 
 
-def select_comments(findings, anchors, already_published):
-    comments, fingerprints = [], []
+def anchor_identities(anchors):
+    occurrences = Counter()
+    identities = {}
+    for anchor, code in sorted(anchors.items()):
+        path, side, _ = anchor
+        key = path, side, code.strip()
+        occurrences[key] += 1
+        identities[anchor] = (*key, occurrences[key])
+    return identities
+
+
+def finding_fingerprint(identity, kind):
+    return hashlib.sha256(json.dumps([*identity, kind]).encode()).hexdigest()
+
+
+def active_fingerprints(identities, previous, partial):
+    active = set(previous) if partial else set()
+    for identity in identities.values():
+        path, side, evidence, occurrence = identity
+        for kind in ("correctness", "security", "reliability"):
+            fingerprint = finding_fingerprint(identity, kind)
+            if fingerprint in previous:
+                active.add(fingerprint)
+            elif occurrence == 1:
+                # Older releases tracked a single finding for each distinct line of text.
+                legacy = hashlib.sha256(json.dumps([path, side, kind, evidence]).encode()).hexdigest()
+                if legacy in previous:
+                    active.add(fingerprint)
+    return active
+
+
+def select_comments(findings, anchors, already_published, partial=False):
+    identities = anchor_identities(anchors)
+    active = active_fingerprints(identities, already_published, partial)
+    comments = []
     for finding in sorted(findings, key=lambda issue: issue.impact != "high"):
-        evidence = anchors.get((finding.path, finding.side, finding.line), "").strip()
+        anchor = finding.path, finding.side, finding.line
+        evidence = anchors.get(anchor, "").strip()
         if not evidence or "[REDACTED]" in evidence or evidence != finding.evidence.strip():
             continue
         failure, fix = clean_comment(finding.failure), clean_comment(finding.fix)
         if not (20 <= len(failure) <= 700 and 12 <= len(fix) <= 400):
             continue
-        fingerprint = hashlib.sha256(
-            json.dumps([finding.path, finding.side, finding.kind, evidence]).encode()
-        ).hexdigest()
-        if fingerprint in already_published or fingerprint in fingerprints:
+        fingerprint = finding_fingerprint(identities[anchor], finding.kind)
+        if fingerprint in active:
             continue
         comments.append({
             "path": finding.path, "line": finding.line, "side": finding.side,
             "body": f"{failure}\n\n**Suggested fix:** {fix}",
         })
-        fingerprints.append(fingerprint)
+        active.add(fingerprint)
         if len(comments) == 2:
             break
-    return comments, fingerprints
+    return comments, sorted(active)
 
 
 class ModelReview:

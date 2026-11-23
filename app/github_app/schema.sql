@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS github_delivery (
 CREATE INDEX IF NOT EXISTS github_delivery_pending
     ON github_delivery (next_dispatch_at) WHERE processed_at IS NULL;
 
+ALTER TABLE github_delivery ADD COLUMN IF NOT EXISTS retry_not_before timestamptz;
+
 CREATE TABLE IF NOT EXISTS github_review_run (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     installation_id bigint NOT NULL,
@@ -26,6 +28,11 @@ CREATE TABLE IF NOT EXISTS github_review_run (
     github_review_id bigint,
     UNIQUE (installation_id, repository_id, pr_number, base_ref, base_sha, head_sha)
 );
+
+ALTER TABLE github_review_run
+    ADD COLUMN IF NOT EXISTS publication_payload jsonb,
+    ADD COLUMN IF NOT EXISTS publication_retry_at timestamptz,
+    ADD COLUMN IF NOT EXISTS reviewed_at timestamptz;
 
 CREATE TABLE IF NOT EXISTS github_model_usage (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

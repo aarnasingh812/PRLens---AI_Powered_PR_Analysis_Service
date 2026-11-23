@@ -9,3 +9,4 @@ python-dotenv
 pydantic>=2
 psycopg[binary]
 PyJWT[crypto]
+cryptography
